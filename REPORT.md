@@ -73,3 +73,47 @@ In **`io-intensive`**, all three consumers show very similar totals (~653–664 
   - `io-intensive-unix-consumer`: `9,934 / 29,878` (**33.2%**) in `1 ms – 10 ms`.
   - `io-intensive-shm-consumer`: `8,710 / 26,101` (**33.4%**) in `1 ms – 10 ms`.
   - In `io-intensive/*/consumer.c`, `SYNC_INTERVAL` is `1`, so every update performs a `write()` to `updates.log` followed by an `fsync()` (plus `printf()`). The buffered `write()`/IPC/`printf()` calls remain fast (`< 10 us` and `10–100 us`), while the ~`9,930` `fsync()` calls block waiting for storage durability and shift into the `1 ms – 10 ms` bucket—capping throughput at ~220 updates/s (~45 seconds total).
+
+---
+
+## 5. Bonus: Plotting `results/*.json` (`plot_results.py` & `Makefile`)
+
+### What it does
+`plot_results.py` (invoked via the `Makefile`) reads all `<workload>-<ipc>-<role>.json` files in `results/` and generates PNG charts summarizing syscall rates over time, duration histograms, and total syscalls across IPC mechanisms.
+
+**Requirements:** Python 3 and `matplotlib` (`python3 -m pip install --user matplotlib`).
+
+**Usage:**
+```console
+make          # generate plots from results/*.json into plots/ (default target)
+make clean    # remove plots/
+make help     # list targets
+```
+You can also run `python3 plot_results.py [-i results] [-o plots]` directly or override `INPUT_DIR` / `OUTPUT_DIR` in `make plot`.
+
+### How it was measured
+Each JSON line emitted by `observer` provides one 1-second interval of `syscall_count` and `syscall_duration_histogram`. `plot_results.py` groups the parsed time series by `(workload, role, ipc)`, plots per-second `syscall_count` against elapsed seconds, sums the 5 histogram buckets across each run (plotted on a log scale so both single-digit and 10k+ buckets remain visible), and compares total syscalls across workloads and IPCs.
+
+### Example output
+Running `make` prints:
+```text
+python3 plot_results.py -i "results" -o "plots"
+Generated plots:
+  plots/syscall_over_time.png
+  plots/duration_histograms.png
+  plots/ipc_comparison.png
+```
+Generated files:
+- `plots/syscall_over_time.png` (time series of syscalls/s per workload and role)
+- `plots/duration_histograms.png` (log-scale 5-bucket duration comparison)
+- `plots/ipc_comparison.png` (total syscalls grouped by workload and IPC)
+
+Can also embed/view the charts directly from `plots/`:
+- ![Syscall Count Over Time](plots/syscall_over_time.png)
+- ![Syscall Duration Histograms](plots/duration_histograms.png)
+- ![Total Syscalls by Workload and IPC](plots/ipc_comparison.png)
+
+### What it shows
+- **`syscall_over_time.png`:** In `cpu-intensive`, `net` bursts at ~2,300–2,600 syscalls/s during seconds 1–4 before finishing at second 5, while `unix` and `shm` stay near `0`/s. In `io-intensive`, all three consumers run at a steady ~650–700 syscalls/s for 40–45 seconds because `fsync()` paces the loop; the `shm` producer stays steady at ~450 syscalls/s (`futex` wait + signal per update), while the `unix` producer runs at ~210/s with occasional ~420/s spikes.
+- **`duration_histograms.png`:** Visually highlights the contrast between `cpu-intensive` (all syscalls `< 1 ms`, 99.94% `< 10 us` in `net`) and `io-intensive` consumers (a second peak at `1 ms – 10 ms` from `fsync()`), as well as the `io-intensive` `shm` producer's `9.8k` calls in `1 ms – 10 ms` (`pthread_cond_wait` blocking on a full ring buffer) and `unix` producer's `46` calls `>= 10 ms` (socket backpressure stalls).
+- **`ipc_comparison.png`:** Shows at a glance that IPC syscall differences (`net` vs. `unix` vs. `shm`) stand out sharply in `cpu-intensive`, while `io-intensive` consumer totals converge (~26k–30k) under the `fsync()` bottleneck.
