@@ -21,4 +21,11 @@ struct syscall_stats {
 	__u64 cpu_time_ns;
 };
 
+/* Active on-CPU slice recorded on sched_switch. */
+struct cpu_slice {
+	__u64 start_ns;
+	__u32 tgid;
+	__u32 pad;
+};
+
 #endif /* OBSERVER_H */

@@ -32,20 +32,18 @@ struct {
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 16384);
-	__type(key, __u32);   /* kernel tid */
-	__type(value, __u64); /* sched-in time, ns */
+	__type(key, __u32);              /* kernel tid */
+	__type(value, struct cpu_slice); /* sched-in time and owning tgid */
 } cpu_start SEC(".maps");
 
-static __always_inline bool is_target(__u64 pid_tgid)
+static __always_inline struct syscall_stats *target_stats_tgid(__u32 tgid)
 {
-	__u32 tgid = (__u32)(pid_tgid >> 32);
-
 	return bpf_map_lookup_elem(&stats, &tgid);
 }
 
-static __always_inline bool is_target(__u64 pid_tgid)
+static __always_inline struct syscall_stats *target_stats(__u64 pid_tgid)
 {
-	return target_stats(pid_tgid) != NULL;
+	return target_stats_tgid((__u32)(pid_tgid >> 32));
 }
 
 static __always_inline __u32 duration_bucket(__u64 ns)
@@ -119,15 +117,26 @@ SEC("tracepoint/sched/sched_process_exit")
 int on_thread_exit(void *ctx)
 {
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	struct syscall_stats *st;
+	struct cpu_slice *slice;
 	__u32 tid;
 
 	(void)ctx;
-	if (!is_target(pid_tgid))
+	st = target_stats(pid_tgid);
+	if (!st)
 		return 0;
 
 	bpf_map_delete_elem(&syscall_start, &pid_tgid);
+
 	tid = (__u32)pid_tgid;
-	bpf_map_delete_elem(&cpu_start, &tid);
+	slice = bpf_map_lookup_elem(&cpu_start, &tid);
+	if (slice) {
+		__u64 now = bpf_ktime_get_ns();
+
+		if (now > slice->start_ns)
+			st->cpu_time_ns += now - slice->start_ns;
+		bpf_map_delete_elem(&cpu_start, &tid);
+	}
 
 	return 0;
 }
@@ -138,32 +147,39 @@ int BPF_PROG(on_sched_switch, bool preempt,
 {
 	__u32 prev_tgid = prev->tgid;
 	__u32 next_tgid = next->tgid;
+	struct syscall_stats *prev_st;
+	struct syscall_stats *next_st;
 	__u64 now;
 
 	(void)preempt;
-	if (prev_tgid != target_tgid && next_tgid != target_tgid)
+	prev_st = target_stats_tgid(prev_tgid);
+	next_st = target_stats_tgid(next_tgid);
+	if (!prev_st && !next_st)
 		return 0;
 
 	now = bpf_ktime_get_ns();
 
-	if (prev_tgid == target_tgid) {
+	if (prev_st) {
 		__u32 prev_tid = prev->pid;
-		__u64 *start = bpf_map_lookup_elem(&cpu_start, &prev_tid);
+		struct cpu_slice *slice =
+			bpf_map_lookup_elem(&cpu_start, &prev_tid);
 
-		if (start) {
-			__u64 dur = now > *start ? now - *start : 0;
-			struct syscall_stats *st = this_cpu_stats();
-
+		if (slice) {
+			if (now > slice->start_ns)
+				prev_st->cpu_time_ns += now - slice->start_ns;
 			bpf_map_delete_elem(&cpu_start, &prev_tid);
-			if (st)
-				st->cpu_time_ns += dur;
 		}
 	}
 
-	if (next_tgid == target_tgid) {
+	if (next_st) {
 		__u32 next_tid = next->pid;
+		struct cpu_slice slice = {
+			.start_ns = now,
+			.tgid = next_tgid,
+			.pad = 0,
+		};
 
-		bpf_map_update_elem(&cpu_start, &next_tid, &now, BPF_ANY);
+		bpf_map_update_elem(&cpu_start, &next_tid, &slice, BPF_ANY);
 	}
 
 	return 0;

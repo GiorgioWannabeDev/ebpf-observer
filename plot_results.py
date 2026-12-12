@@ -19,19 +19,27 @@ ROLE_ORDER = ["consumer", "producer"]
 
 
 def parse_filename(path):
-    """Extract (workload, ipc, role) from <workload>-<ipc>-<role>.json."""
+    """Extract (workload, ipc, role) from <workload>-<ipc>-<role>.json.
+
+    Returns None for auxiliary bonus outputs (e.g. pair-*.json, stress-*.json).
+    """
     stem = os.path.splitext(os.path.basename(path))[0]
+    if stem.startswith(("pair-", "stress-")):
+        return None
     parts = stem.rsplit("-", 2)
-    if len(parts) == 3:
+    if len(parts) == 3 and parts[1] in IPC_ORDER and parts[2] in ROLE_ORDER:
         return parts[0], parts[1], parts[2]
-    return stem, "unknown", "unknown"
+    return None
 
 
 def load_results(input_dir):
-    """Load all JSON-line files from input_dir grouped by (workload, role, ipc)."""
+    """Load all standard JSON-line files from input_dir grouped by (workload, role, ipc)."""
     data = defaultdict(dict)
     for path in sorted(glob.glob(os.path.join(input_dir, "*.json"))):
-        workload, ipc, role = parse_filename(path)
+        parsed = parse_filename(path)
+        if parsed is None:
+            continue
+        workload, ipc, role = parsed
         with open(path, encoding="utf-8") as fh:
             rows = [json.loads(line) for line in fh if line.strip()]
         if not rows:

@@ -18,6 +18,7 @@
 struct target_proc {
 	pid_t pid;
 	struct syscall_stats prev;
+	__u64 prev_cpu_ns;
 };
 
 static volatile sig_atomic_t stopping;
@@ -99,7 +100,37 @@ static __u64 monotonic_ns(void)
 	return (__u64)ts.tv_sec * 1000000000ULL + (__u64)ts.tv_nsec;
 }
 
-static void print_sample(pid_t pid, const struct syscall_stats *s,
+static void add_inflight_cpu(const struct bpf_map *cpu_start_map, __u64 now_ns,
+			     const struct target_proc *targets, int ntargets,
+			     __u64 *inflight_ns)
+{
+	__u32 key, next_key;
+	const __u32 *cur_key = NULL;
+	int i;
+
+	memset(inflight_ns, 0, (size_t)ntargets * sizeof(*inflight_ns));
+
+	while (bpf_map__get_next_key(cpu_start_map, cur_key, &next_key,
+				     sizeof(next_key)) == 0) {
+		struct cpu_slice slice;
+
+		if (bpf_map__lookup_elem(cpu_start_map, &next_key,
+					 sizeof(next_key), &slice,
+					 sizeof(slice), 0) == 0 &&
+		    now_ns > slice.start_ns) {
+			for (i = 0; i < ntargets; i++) {
+				if ((__u32)targets[i].pid == slice.tgid) {
+					inflight_ns[i] += now_ns - slice.start_ns;
+					break;
+				}
+			}
+		}
+		key = next_key;
+		cur_key = &key;
+	}
+}
+
+static void print_sample(time_t ts, pid_t pid, const struct syscall_stats *s,
 			 __u64 cpu_time_ms, double cpu_percent)
 {
 	unsigned long long calls = 0;
@@ -118,7 +149,7 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 	printf(",\"syscall_duration_histogram\":[");
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		printf("%s%llu", b ? "," : "",
-			   (unsigned long long)s->duration_hist[b]);
+		       (unsigned long long)s->duration_hist[b]);
 	printf("]");
 	printf(",\"cpu_time_ms\":%llu", (unsigned long long)cpu_time_ms);
 	printf(",\"cpu_percent\":%.2f", cpu_percent);
@@ -129,10 +160,12 @@ static void print_sample(pid_t pid, const struct syscall_stats *s,
 int main(int argc, char **argv)
 {
 	struct target_proc targets[MAX_TARGETS];
-	struct syscall_stats cur, delta;
+	struct syscall_stats cur[MAX_TARGETS];
+	struct syscall_stats delta;
 	struct syscall_stats *percpu = NULL;
 	struct observer_bpf *skel = NULL;
 	__u64 prev_ns, now_ns, wall_ns;
+	int ntargets = 0;
 	int ret = 1;
 	int ncpus;
 	int i, j;
@@ -168,6 +201,7 @@ int main(int argc, char **argv)
 		targets[ntargets].pid = pid;
 		memset(&targets[ntargets].prev, 0,
 		       sizeof(targets[ntargets].prev));
+		targets[ntargets].prev_cpu_ns = 0;
 		ntargets++;
 	}
 
@@ -228,8 +262,8 @@ int main(int argc, char **argv)
 
 	prev_ns = monotonic_ns();
 	while (!stopping) {
-		__u64 cpu_time_ms;
-		double cpu_percent;
+		__u64 inflight_ns[MAX_TARGETS];
+		time_t ts;
 
 		sleep(SAMPLE_INTERVAL_SEC);
 		if (stopping)
@@ -239,29 +273,49 @@ int main(int argc, char **argv)
 		for (i = 0; i < ntargets; i++) {
 			err = read_totals(skel->maps.stats,
 					  (__u32)targets[i].pid,
-					  percpu, ncpus, &cur);
+					  percpu, ncpus, &cur[i]);
 			if (err) {
 				fprintf(stderr,
 					"Failed to read stats for PID %d: %s\n",
 					targets[i].pid, strerror(-err));
 				goto out;
 			}
-			delta = cur;
-			stats_sub(&delta, &targets[i].prev);
-			targets[i].prev = cur;
-			print_sample(ts, targets[i].pid, &delta);
 		}
+
 		now_ns = monotonic_ns();
 		wall_ns = now_ns > prev_ns ? now_ns - prev_ns : 0;
 		prev_ns = now_ns;
-		delta = cur;
-		stats_sub(&delta, &prev);
-		prev = cur;
-		cpu_time_ms = cur.cpu_time_ns / 1000000ULL;
-		cpu_percent = wall_ns ?
-			(double)delta.cpu_time_ns / (double)wall_ns * 100.0 :
-			0.0;
-		print_sample(pid, &delta, cpu_time_ms, cpu_percent);
+
+		add_inflight_cpu(skel->maps.cpu_start, now_ns,
+				 targets, ntargets, inflight_ns);
+
+		for (i = 0; i < ntargets; i++) {
+			__u64 effective_cpu_ns;
+			__u64 delta_cpu_ns;
+			__u64 cpu_time_ms;
+			double cpu_percent;
+
+			delta = cur[i];
+			stats_sub(&delta, &targets[i].prev);
+			targets[i].prev = cur[i];
+
+			effective_cpu_ns = cur[i].cpu_time_ns + inflight_ns[i];
+			if (effective_cpu_ns > targets[i].prev_cpu_ns) {
+				delta_cpu_ns = effective_cpu_ns -
+					       targets[i].prev_cpu_ns;
+				targets[i].prev_cpu_ns = effective_cpu_ns;
+			} else {
+				delta_cpu_ns = 0;
+			}
+
+			cpu_time_ms = targets[i].prev_cpu_ns / 1000000ULL;
+			cpu_percent = wall_ns ?
+				(double)delta_cpu_ns / (double)wall_ns * 100.0 :
+				0.0;
+
+			print_sample(ts, targets[i].pid, &delta,
+				     cpu_time_ms, cpu_percent);
+		}
 	}
 	ret = 0;
 

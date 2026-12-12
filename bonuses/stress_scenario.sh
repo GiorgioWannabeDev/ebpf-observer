@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compare a workload under Idle VM vs CPU Contention (stress-ng --cpu N)
-# Usage: ./scripts/stress_scenario.sh [workload] [ipc] [role] [workers]
+# Usage: ./bonuses/stress_scenario.sh [workload] [ipc] [role] [workers]
 #   workload: market-data | cpu-intensive | io-intensive  (default: io-intensive)
 #   ipc:      shm | unix | net                            (default: unix)
 #   role:     consumer | producer                         (default: consumer)
