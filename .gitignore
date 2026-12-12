@@ -1,0 +1,5 @@
+bazel-bin
+bazel-ebpf-observer
+bazel-out
+bazel-testlogs
+MODULE.bazel.lock
