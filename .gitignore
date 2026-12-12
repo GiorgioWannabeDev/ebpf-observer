@@ -3,3 +3,7 @@ bazel-ebpf-observer
 bazel-out
 bazel-testlogs
 MODULE.bazel.lock
+io-intensive/net-sock/updates.log
+io-intensive/shm/updates.log
+io-intensive/unix-sock/updates.log
+
