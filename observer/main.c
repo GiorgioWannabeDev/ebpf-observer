@@ -47,6 +47,7 @@ static void stats_add(struct syscall_stats *dst,
 	dst->errors += src->errors;
 	dst->unmatched_exits += src->unmatched_exits;
 	dst->start_failures += src->start_failures;
+	dst->cpu_time_ns += src->cpu_time_ns;
 }
 
 static void stats_sub(struct syscall_stats *dst,
@@ -60,6 +61,7 @@ static void stats_sub(struct syscall_stats *dst,
 	dst->errors -= src->errors;
 	dst->unmatched_exits -= src->unmatched_exits;
 	dst->start_failures -= src->start_failures;
+	dst->cpu_time_ns -= src->cpu_time_ns;
 }
 
 static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
@@ -81,7 +83,18 @@ static int read_totals(const struct bpf_map *map, struct syscall_stats *percpu,
 	return 0;
 }
 
-static void print_sample(pid_t pid, const struct syscall_stats *s)
+static __u64 monotonic_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+		return 0;
+
+	return (__u64)ts.tv_sec * 1000000000ULL + (__u64)ts.tv_nsec;
+}
+
+static void print_sample(pid_t pid, const struct syscall_stats *s,
+			 __u64 cpu_time_ms, double cpu_percent)
 {
 	unsigned long long calls = 0;
 	int b;
@@ -100,7 +113,10 @@ static void print_sample(pid_t pid, const struct syscall_stats *s)
 	for (b = 0; b < SYSCALL_HIST_BUCKETS; b++)
 		printf("%s%llu", b ? "," : "",
 			   (unsigned long long)s->duration_hist[b]);
-	printf("]}\n");
+	printf("]");
+	printf(",\"cpu_time_ms\":%llu", (unsigned long long)cpu_time_ms);
+	printf(",\"cpu_percent\":%.2f", cpu_percent);
+	printf("}\n");
 	fflush(stdout);
 }
 
@@ -109,6 +125,7 @@ int main(int argc, char **argv)
 	struct syscall_stats prev = {0}, cur, delta;
 	struct syscall_stats *percpu = NULL;
 	struct observer_bpf *skel = NULL;
+	__u64 prev_ns, now_ns, wall_ns;
 	int ret = 1;
 	int ncpus;
 	pid_t pid;
@@ -152,7 +169,11 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_signal);
 	fprintf(stderr, "Watching PID %d; Ctrl-C to stop.\n", pid);
 
+	prev_ns = monotonic_ns();
 	while (!stopping) {
+		__u64 cpu_time_ms;
+		double cpu_percent;
+
 		sleep(SAMPLE_INTERVAL_SEC);
 		if (stopping)
 			break; /* don't emit a partial interval */
@@ -163,10 +184,17 @@ int main(int argc, char **argv)
 				strerror(-err));
 			goto out;
 		}
+		now_ns = monotonic_ns();
+		wall_ns = now_ns > prev_ns ? now_ns - prev_ns : 0;
+		prev_ns = now_ns;
 		delta = cur;
 		stats_sub(&delta, &prev);
 		prev = cur;
-		print_sample(pid, &delta);
+		cpu_time_ms = cur.cpu_time_ns / 1000000ULL;
+		cpu_percent = wall_ns ?
+			(double)delta.cpu_time_ns / (double)wall_ns * 100.0 :
+			0.0;
+		print_sample(pid, &delta, cpu_time_ms, cpu_percent);
 	}
 	ret = 0;
 
