@@ -2,7 +2,7 @@
 
 ## 1. Measurement Setup & Summary
 
-All 18 baseline runs were collected with `./run.sh <workload> <ipc> [consumer|producer]` and stored in `results/<workload>-<ipc>-<role>.json`. Each JSON line reports one 1-second sampling interval of completed syscalls, error count, a 5-bucket duration histogram (`[<10us, <100us, <1ms, <10ms, >=10ms]`), cumulative CPU time (`cpu_time_ms`), and interval CPU utilization (`cpu_percent`).
+All 18 baseline runs were collected with `./run.sh <workload> <ipc> [consumer|producer]` and stored in `results/<workload>-<ipc>-<role>.json`. An unmodified copy of all submitted JSON artefacts and charts is preserved in `submitted_artifacts/` (`submitted_artifacts/results/` and `submitted_artifacts/plots/`) so re-running `./run.sh`, `./compile_and_run.sh`, or `make` never overwrites the data analyzed in this report. Each JSON line reports one 1-second sampling interval of completed syscalls, error count, a 5-bucket duration histogram (`[<10us, <100us, <1ms, <10ms, >=10ms]`), cumulative CPU time (`cpu_time_ms`), and interval CPU utilization (`cpu_percent`).
 
 | Run | Samples (s) | Syscalls | Errors | Histogram `[<10us, <100us, <1ms, <10ms, >=10ms]` | CPU Time (ms) | Avg CPU (%) |
 | --- | ---: | ---: | ---: | --- | ---: | ---: |
@@ -103,9 +103,11 @@ In **`io-intensive`**, all three consumers show nearly identical totals (~665–
 * **Requirements:** Python 3 and `matplotlib` (`python3 -m pip install --user matplotlib`).
 * **Usage:**
   ```console
-  make          # generate plots from results/*.json into plots/ (default target)
+  make plot     # generate plots from results/*.json into plots/
+  make all      # run the full pipeline (build, baselines, pair, stress, plot)
+  make demo     # fast end-to-end run of every feature once
   make clean    # remove plots/
-  make help     # list targets
+  make help     # list all targets and options
   ```
   You can also run `python3 plot_results.py [-i results] [-o plots]` directly or override `INPUT_DIR` / `OUTPUT_DIR` in `make plot`.
 * **How it was measured:** Each JSON line emitted by `observer` provides one 1-second interval of `syscall_count` and `syscall_duration_histogram`. `plot_results.py` groups the parsed time series by `(workload, role, ipc)`, plots per-second `syscall_count` against elapsed seconds, sums the 5 histogram buckets across each run (plotted on a log scale so both single-digit and 10k+ buckets remain visible), and compares total syscalls across workloads and IPCs.
@@ -117,10 +119,10 @@ In **`io-intensive`**, all three consumers show nearly identical totals (~665–
     plots/duration_histograms.png
     plots/ipc_comparison.png
   ```
-  Generated charts:
-  - ![Syscall Count Over Time](plots/syscall_over_time.png)
-  - ![Syscall Duration Histograms](plots/duration_histograms.png)
-  - ![Total Syscalls by Workload and IPC](plots/ipc_comparison.png)
+  Generated charts (preserved in `submitted_artifacts/plots/`):
+  - ![Syscall Count Over Time](submitted_artifacts/plots/syscall_over_time.png)
+  - ![Syscall Duration Histograms](submitted_artifacts/plots/duration_histograms.png)
+  - ![Total Syscalls by Workload and IPC](submitted_artifacts/plots/ipc_comparison.png)
 * **What it shows:**
   - **`syscall_over_time.png`:** In `cpu-intensive`, `net` bursts at ~2,250–2,570 syscalls/s during seconds 1–4 before finishing at second 5, while `unix` and `shm` stay near `0`/s. In `io-intensive`, all three consumers run at a steady ~660–710 syscalls/s for 45 seconds because `fsync()` paces the loop; the `shm` producer stays steady at ~450 syscalls/s (`futex` wait + signal per update), while the `unix` producer runs at ~210/s with periodic ~420/s spikes.
   - **`duration_histograms.png`:** Visually highlights the contrast between `cpu-intensive` (all syscalls `< 1 ms`, 99.58% `< 10 us` in `net` consumer) and `io-intensive` consumers (a second peak of ~`10.0k` calls at `1 ms – 10 ms` from `fsync()`), as well as the `io-intensive` `shm` producer's `9.9k` calls in `1 ms – 10 ms` (`pthread_cond_wait` blocking on a full ring buffer) and `unix` producer's `46` calls `>= 10 ms` (socket backpressure stalls).
@@ -176,3 +178,50 @@ In **`io-intensive`**, all three consumers show nearly identical totals (~665–
 * **What it proves:** Watching both ends of the IPC channel simultaneously exposes **live backpressure** with 1-second lockstep visibility:
   * In **`shm`**, every single second the producer's `>=1ms` count (`223, 294, 312, 287, 287, 298, 321, 173, 150, 141`) mirrors the consumer's `>=1ms` `fsync()` count (`223, 292, 312, 287, 287, 298, 321, 172, 149, 139`) almost **1-to-1** (`9,923` vs. `10,001` overall). Once the 100-slot ring buffer fills up, every `fsync()` stall on the consumer immediately translates into a matching `futex()` (`pthread_cond_wait`) stall on the producer.
   * In **`unix`**, the kernel socket buffer absorbs ~210 updates between stalls, so the producer bursts fast `<10us` `send()` calls and only stalls `1–2` times/s in `>=10ms` (`46` stalls total) whenever the socket buffer fills, proving how IPC buffering shapes backpressure propagation.
+
+---
+
+## 6. Thought Process, Design Decisions & LLM Usage
+
+### 6.1 Engineering Thought Process
+
+We approached the project iteratively in five stages, validating every hypothesis against real kernel measurements on the VM before moving on:
+
+1. **Core eBPF syscall observer first (TODO 1–6):**
+   We started by splitting the kernel side ([observer/observer.bpf.c](observer/observer.bpf.c)) and user side ([observer/main.c](observer/main.c)) cleanly:
+   - Keying `syscall_start` by full `pid_tgid` rather than `tgid` alone so multi-threaded processes cannot overwrite each other's in-flight timestamps.
+   - Using per-CPU maps for counters and histogram buckets to avoid cross-core atomic contention on every syscall.
+   - Hooking `sched_process_exit` so terminating threads never leak stale entries in `syscall_start`.
+   - Keeping user space simple: reading per-CPU arrays across `libbpf_num_possible_cpus()`, summing into a total struct, and taking per-second deltas (`stats_sub`) so each JSON line describes an isolated 1-second interval.
+
+2. **Running all 18 baselines and questioning every "weird" number:**
+   Instead of stopping at raw tables, we cross-checked every surprising result directly against the workload C source code:
+   - Why did `cpu-intensive-unix` make only **15 syscalls** while `cpu-intensive-net` made **~9,900**? Inspecting `cpu-intensive/unix-sock/` revealed `writev`/`readv` batching (`IOV_BATCH_LIMIT = 1024`), whereas `net-sock` called `send`/`recv` per integer.
+   - Why did `io-intensive` consumers have **~30,000 syscalls** with **33.3% in `1–10ms`**? Inspecting `io-intensive/*/consumer.c` showed `SYNC_INTERVAL = 1` (`write` + `fsync` per update across 10,000 updates), while `printf` stayed block-buffered (~60 flushes) because `run.sh` redirects stdout to `/dev/null`.
+   - Why did `market-data-*` and `io-intensive-net-producer` report **0 syscalls**? Because they finish (or fill the kernel loopback socket buffer and exit) before `observer` finishes loading and attaching its tracepoints.
+
+3. **Turning raw JSON-lines into visual evidence (`plot_results.py`):**
+   With 18 baseline JSON files, scanning numbers in tables hides temporal patterns (like bursts vs. steady pacing). We built `plot_results.py` to generate time-series, log-scale duration histograms (so single-digit buckets and 10k+ buckets remain visible together), and IPC comparisons, wired to a `Makefile`.
+
+4. **Choosing bonuses that directly answer open questions from the baseline analysis:**
+   Each bonus was chosen to prove a specific hypothesis raised by the baseline data:
+   - **CPU time & utilization (`tp_btf/sched_switch`):** Baseline syscall counts alone showed `cpu-intensive-shm` doing almost 0 syscalls/s for 38 seconds; adding on-CPU tracking directly proved it was spending **91–98% CPU** in user space, while `io-intensive` consumers spent **>92% off-CPU** waiting on `fsync`.
+   - **Multi-process observation (`PERCPU_HASH` + `bonuses/run_pair.sh`):** Baseline single-PID runs suggested `io-intensive-shm` producer stalls were caused by consumer `fsync` backpressure. Refactoring `stats` from a single-PID `.rodata` global + `PERCPU_ARRAY` to a `BPF_MAP_TYPE_PERCPU_HASH` (up to 64 PIDs) let one observer watch both processes simultaneously and prove the 1-to-1 lockstep correlation in real time.
+   - **CPU contention scenario (`bonuses/stress_scenario.sh`):** Because `sys_enter → sys_exit` measures wall-clock duration, we hypothesized that CPU oversubscription would inflate syscall tail latency via runqueue delay. Running an idle baseline immediately followed by `stress-ng --cpu $(nproc)` confirmed a **4.9× jump** in `<1ms` syscalls and **13× more** `>=10ms` outliers.
+
+5. **Integration debugging & unifying the workflow:**
+   Merging parallel feature branches surfaced real edge cases that we diagnosed and fixed:
+   - **Uninterrupted CPU bursts reporting `0.00%`:** Initially, `cpu_time_ns` was only accumulated on `sched_switch` out, so a thread spinning undisturbed across multiple 1-second ticks printed `0.00%` followed by a catch-up spike. We fixed this by storing `{start_ns, tgid}` in `cpu_start` and having `main.c` (`add_inflight_cpu`) fold currently-running slices into each tick while also flushing `cpu_start` on `sched_process_exit`.
+   - **Auxiliary JSON files breaking plotting:** Once `pair-*.json` and `stress-*.json` were added to `results/`, `plot_results.py` had to explicitly filter out non-baseline prefixes in `parse_filename()`.
+   - **Single entry point:** We expanded `Makefile` into one unified interface (`make all`, `make demo`, `make build`, `make run`, `make run-all`, `make pair`, `make stress`, `make observe`, `make plot`, `make help`) so every feature can be built and reproduced from a single entry point.
+
+---
+
+### 6.2 How We Used LLMs (and Our Train of Thought)
+
+We used an LLM coding assistant as a **pair programmer and eBPF reference**, keeping engineering decisions, verification, and root-cause checks grounded in actual runs on the course VM:
+
+- **eBPF API & verifier guidance:** When extending the observer beyond the starter TODOs—especially switching to `tp_btf/sched_switch` (`BPF_PROG`) and refactoring from a single `.rodata` `target_tgid` to a `BPF_MAP_TYPE_PERCPU_HASH`—we asked the LLM about safe BPF map layouts, `libbpf` per-CPU lookup/update sizing, and verifier-friendly patterns (e.g., pre-populating zeroed per-CPU entries before attach so kernel-side filtering is a single hash lookup).
+- **Iterative debugging when measurements looked off:** Rather than accepting generated code blindly, we inspected actual `results/*.json` outputs. For example, noticing the `0.00%` / catch-up spike artifact in `cpu-intensive-shm` prompted us to discuss in-flight slice accounting with the LLM, leading to `struct cpu_slice` + `add_inflight_cpu()` in `main.c` and cleanup in `on_thread_exit`.
+- **Tooling & experiment scaffolding:** We used the LLM to accelerate boilerplate around the core C/eBPF work—specifically `plot_results.py` (`matplotlib` layout and log-scale labels), `bonuses/stress_scenario.sh` (clean `trap` teardown and Markdown summary generator), `bonuses/run_pair.sh`, and the unified `Makefile`.
+- **Report structuring & data cross-checking:** After collecting all JSON files on the VM, we used the LLM to help aggregate exact numbers from `results/*.json`, verify that our explanations matched the workload source files (`cpu-intensive/`, `io-intensive/`, `market-data/`), and organize the findings clearly in `REPORT.md`. Every claim, table, and command was checked against the actual repository files and executed on the VM.
