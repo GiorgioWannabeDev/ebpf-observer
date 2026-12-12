@@ -149,35 +149,33 @@ int BPF_PROG(on_sched_switch, bool preempt,
 	__u32 next_tgid = next->tgid;
 	struct syscall_stats *prev_st;
 	struct syscall_stats *next_st;
-	__u64 now;
+	__u64 now = 0;
 
 	(void)preempt;
 	prev_st = target_stats_tgid(prev_tgid);
-	next_st = target_stats_tgid(next_tgid);
-	if (!prev_st && !next_st)
-		return 0;
-
-	now = bpf_ktime_get_ns();
-
 	if (prev_st) {
 		__u32 prev_tid = prev->pid;
 		struct cpu_slice *slice =
 			bpf_map_lookup_elem(&cpu_start, &prev_tid);
 
 		if (slice) {
+			now = bpf_ktime_get_ns();
 			if (now > slice->start_ns)
 				prev_st->cpu_time_ns += now - slice->start_ns;
 			bpf_map_delete_elem(&cpu_start, &prev_tid);
 		}
 	}
 
+	next_st = target_stats_tgid(next_tgid);
 	if (next_st) {
 		__u32 next_tid = next->pid;
-		struct cpu_slice slice = {
-			.start_ns = now,
-			.tgid = next_tgid,
-			.pad = 0,
-		};
+		struct cpu_slice slice;
+
+		if (!now)
+			now = bpf_ktime_get_ns();
+		slice.start_ns = now;
+		slice.tgid = next_tgid;
+		slice.pad = 0;
 
 		bpf_map_update_elem(&cpu_start, &next_tid, &slice, BPF_ANY);
 	}

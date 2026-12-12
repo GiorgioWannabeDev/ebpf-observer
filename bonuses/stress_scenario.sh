@@ -33,10 +33,11 @@ consumer | producer) ;;
 *) echo "Invalid role: $role" >&2; exit 1 ;;
 esac
 
-if ! command -v stress-ng >/dev/null 2>&1; then
-	echo "ERROR: stress-ng is not installed." >&2
-	echo "Install it with: sudo apt update && sudo apt install -y stress-ng" >&2
-	exit 1
+if command -v stress-ng >/dev/null 2>&1; then
+	stress_mode="stress-ng"
+else
+	stress_mode="builtin-cpu"
+	echo "Note: stress-ng not found; using built-in $workers-worker CPU burner fallback." >&2
 fi
 
 sudo=sudo
@@ -65,14 +66,40 @@ idle_json="$outdir/stress-idle-${workload}-${ipc}-${role}.json"
 load_json="$outdir/stress-loaded-${workload}-${ipc}-${role}.json"
 
 bg_pids=()
-stress_pid=""
+stress_pids=()
+
+start_stress() {
+	stress_pids=()
+	if [ "$stress_mode" = "stress-ng" ]; then
+		echo "[2/2] Starting stress-ng --cpu $workers (1s warmup)..."
+		stress-ng --cpu "$workers" --timeout 180s --quiet >/dev/null 2>&1 &
+		stress_pids=("$!")
+	else
+		echo "[2/2] Starting $workers built-in CPU burner workers (1s warmup)..."
+		local i
+		for ((i = 0; i < workers; i++)); do
+			python3 -c 'import time
+end = time.monotonic() + 180.0
+x = 1
+while time.monotonic() < end:
+    for _ in range(10000):
+        x = (x * 1664525 + 1013904223) & 0xffffffff' >/dev/null 2>&1 &
+			stress_pids+=("$!")
+		done
+	fi
+}
 
 stop_stress() {
-	if [ -n "$stress_pid" ]; then
-		kill -TERM "$stress_pid" 2>/dev/null || true
-		pkill -TERM -P "$stress_pid" 2>/dev/null || true
-		wait "$stress_pid" 2>/dev/null || true
-		stress_pid=""
+	if [ "${#stress_pids[@]}" -gt 0 ]; then
+		local p
+		for p in "${stress_pids[@]}"; do
+			kill -TERM "$p" 2>/dev/null || true
+			pkill -TERM -P "$p" 2>/dev/null || true
+		done
+		for p in "${stress_pids[@]}"; do
+			wait "$p" 2>/dev/null || true
+		done
+		stress_pids=()
 	fi
 }
 
@@ -131,7 +158,7 @@ run_observed() {
 echo ""
 echo "================================================================="
 echo " Stress Scenario: $workload / $ipc / $role"
-echo " VM vCPUs: $ncpus | stress-ng workers: $workers"
+echo " VM vCPUs: $ncpus | CPU load workers: $workers ($stress_mode)"
 echo "================================================================="
 
 # 1. Idle baseline run FIRST (zero residual load)
@@ -142,10 +169,8 @@ echo "      Done in ${idle_ms} ms -> $idle_json"
 
 sleep 0.5
 
-# 2. Loaded run under stress-ng --cpu <workers>
-echo "[2/2] Starting stress-ng --cpu $workers (1s warmup)..."
-stress-ng --cpu "$workers" --timeout 180s --quiet >/dev/null 2>&1 &
-stress_pid=$!
+# 2. Loaded run under CPU contention
+start_stress
 sleep 1
 
 echo "      Running workload under CPU contention..."
