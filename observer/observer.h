@@ -5,6 +5,9 @@
 /* <10us, <100us, <1ms, <10ms, >=10ms */
 #define SYSCALL_HIST_BUCKETS 5
 
+/* Maximum number of PIDs observed simultaneously. */
+#define MAX_TARGETS 64
+
 struct syscall_stats {
 	/* Completed syscalls, bucketed by duration. */
 	__u64 duration_hist[SYSCALL_HIST_BUCKETS];
